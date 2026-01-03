@@ -250,37 +250,38 @@ class DiffSketcherPipeline(ModelState):
                 perceptual_loss_fn = DISTS_PIQ()
 
         inputs, mask = self.get_target(target_file,
-                                       self.args.image_size,
-                                       self.results_path,
-                                       self.args.u2net_path,
-                                       self.args.mask_object,
-                                       self.args.fix_scale,
-                                       self.device)
+                                    self.args.image_size,
+                                    self.results_path,
+                                    self.args.u2net_path,
+                                    self.args.mask_object,
+                                    self.args.fix_scale,
+                                    self.device)
         inputs = inputs.detach()  # inputs as GT
         self.print("inputs shape: ", inputs.shape)
 
         # load renderer
         renderer = Painter(self.args,
-                           num_strokes=self.args.num_paths,
-                           num_segments=self.args.num_segments,
-                           imsize=self.args.image_size,
-                           device=self.device,
-                           target_im=inputs,
-                           attention_map=attention_map,
-                           mask=mask)
+                        num_strokes=self.args.num_paths,
+                        num_segments=self.args.num_segments,
+                        imsize=self.args.image_size,
+                        device=self.device,
+                        target_im=inputs,
+                        attention_map=attention_map,
+                        mask=mask)
 
         # init img
         img = renderer.init_image(stage=0)
         self.print("init_image shape: ", img.shape)
         log_tensor_img(img, self.results_path, output_prefix="init_sketch")
+
         # load optimizer
         optimizer = SketchPainterOptimizer(renderer,
-                                           self.args.lr,
-                                           self.args.optim_opacity,
-                                           self.args.optim_rgba,
-                                           self.args.color_lr,
-                                           self.args.optim_width,
-                                           self.args.width_lr)
+                                        self.args.lr,
+                                        self.args.optim_opacity,
+                                        self.args.optim_rgba,
+                                        self.args.color_lr,
+                                        self.args.optim_width,
+                                        self.args.width_lr)
         optimizer.init_optimizers()
 
         # log params
@@ -290,7 +291,20 @@ class DiffSketcherPipeline(ModelState):
 
         best_visual_loss, best_semantic_loss = 100, 100
         best_iter_v, best_iter_s = 0, 0
-        min_delta = 1e-6
+        min_delta = 1e-6  # keep original behavior for best tracking
+
+        # ========= Early-Stop (B2) =========
+        # Goal: stop if visual metric doesn't improve for ~100 steps.
+        # We check only at eval_step (default 10), so patience_evals = patience_steps // eval_step.
+        EARLYSTOP_ENABLE = True
+        EARLYSTOP_MIN_STEPS = 200
+        EARLYSTOP_PATIENCE_STEPS = 120
+        EARLYSTOP_MIN_DELTA = 1e-4
+
+        patience_evals = max(1, EARLYSTOP_PATIENCE_STEPS // max(1, self.args.eval_step))
+        best_es_metric = float("inf")
+        bad_evals = 0
+        # ===================================
 
         self.print(f"\ntotal optimization steps: {self.args.num_iter}")
         with tqdm(initial=self.step, total=self.args.num_iter, disable=not self.accelerator.is_main_process) as pbar:
@@ -357,9 +371,6 @@ class DiffSketcherPipeline(ModelState):
                 loss.backward()
                 optimizer.step_()
 
-                # if self.step % self.args.pruning_freq == 0:
-                #     renderer.path_pruning()
-
                 # update lr
                 if self.args.lr_scheduler:
                     optimizer.update_lr(self.step, self.args.decay_steps)
@@ -377,79 +388,103 @@ class DiffSketcherPipeline(ModelState):
 
                 # log raster and svg
                 if self.step % self.args.save_step == 0 and self.accelerator.is_main_process:
-                    # log png
                     plt_batch(inputs,
-                              raster_sketch,
-                              self.step,
-                              prompt,
-                              save_path=self.png_logs_dir.as_posix(),
-                              name=f"iter{self.step}")
-                    # log svg
+                            raster_sketch,
+                            self.step,
+                            prompt,
+                            save_path=self.png_logs_dir.as_posix(),
+                            name=f"iter{self.step}")
                     renderer.save_svg(self.svg_logs_dir.as_posix(), f"svg_iter{self.step}")
-                    # log cross attn
                     if self.args.log_cross_attn:
                         controller = AttentionStore()
                         _, _ = self.diffusion.get_cross_attention([self.args.prompt],
-                                                                  controller,
-                                                                  res=self.args.cross_attn_res,
-                                                                  from_where=("up", "down"),
-                                                                  save_path=self.attn_logs_dir / f"iter{self.step}.png")
+                                                                controller,
+                                                                res=self.args.cross_attn_res,
+                                                                from_where=("up", "down"),
+                                                                save_path=self.attn_logs_dir / f"iter{self.step}.png")
 
-                # log the best raster images and SVG
+                # log the best raster images and SVG + early-stop check
                 if self.step % self.args.eval_step == 0 and self.accelerator.is_main_process:
                     with torch.no_grad():
-                        # visual metric
-                        l_clip_fc, l_clip_conv = self.clip_score_fn.compute_visual_distance(
+                        # visual metric (the same as original)
+                        l_clip_fc_eval, l_clip_conv_eval = self.clip_score_fn.compute_visual_distance(
                             raster_sketch_aug, inputs_aug, clip_norm=False
                         )
-                        loss_eval = sum(l_clip_conv) + l_clip_fc
+                        loss_eval_v = sum(l_clip_conv_eval) + l_clip_fc_eval  # scalar
 
-                        cur_delta = loss_eval.item() - best_visual_loss
+                        # --- Early stop (based on visual metric plateau) ---
+                        if EARLYSTOP_ENABLE and self.step >= EARLYSTOP_MIN_STEPS:
+                            cur = float(loss_eval_v.item())
+                            if best_es_metric - cur > EARLYSTOP_MIN_DELTA:
+                                best_es_metric = cur
+                                bad_evals = 0
+                            else:
+                                bad_evals += 1
+
+                            if bad_evals >= patience_evals:
+                                self.print(
+                                    f"[EarlyStop] stop at step={self.step}, "
+                                    f"best_visual_metric={best_es_metric:.6f}, "
+                                    f"cur_visual_metric={cur:.6f}, "
+                                    f"no_improve_evals={bad_evals} (patience_evals={patience_evals})"
+                                )
+                                # optional: save a snapshot at stop
+                                plt_batch(inputs,
+                                        raster_sketch,
+                                        self.step,
+                                        prompt,
+                                        save_path=self.png_logs_dir.as_posix(),
+                                        name=f"earlystop_iter{self.step}")
+                                renderer.save_svg(self.svg_logs_dir.as_posix(), f"earlystop_svg_iter{self.step}")
+                                break
+                        # -----------------------------------------------
+
+                        # keep original "visual_best" logic
+                        cur_delta = loss_eval_v.item() - best_visual_loss
                         if abs(cur_delta) > min_delta and cur_delta < 0:
-                            best_visual_loss = loss_eval.item()
+                            best_visual_loss = loss_eval_v.item()
                             best_iter_v = self.step
                             plt_batch(inputs,
-                                      raster_sketch,
-                                      best_iter_v,
-                                      prompt,
-                                      save_path=self.results_path.as_posix(),
-                                      name="visual_best")
+                                    raster_sketch,
+                                    best_iter_v,
+                                    prompt,
+                                    save_path=self.results_path.as_posix(),
+                                    name="visual_best")
                             renderer.save_svg(self.results_path.as_posix(), "visual_best")
 
-                        # semantic metric
-                        loss_eval = self.clip_score_fn.compute_text_visual_distance(
+                        # semantic metric (keep original)
+                        loss_eval_s = self.clip_score_fn.compute_text_visual_distance(
                             raster_sketch_aug, self.args.prompt
                         )
-                        cur_delta = loss_eval.item() - best_semantic_loss
-                        if abs(cur_delta) > min_delta and cur_delta < 0:
-                            best_semantic_loss = loss_eval.item()
+                        cur_delta_s = loss_eval_s.item() - best_semantic_loss
+                        if abs(cur_delta_s) > min_delta and cur_delta_s < 0:
+                            best_semantic_loss = loss_eval_s.item()
                             best_iter_s = self.step
                             plt_batch(inputs,
-                                      raster_sketch,
-                                      best_iter_s,
-                                      prompt,
-                                      save_path=self.results_path.as_posix(),
-                                      name="semantic_best")
+                                    raster_sketch,
+                                    best_iter_s,
+                                    prompt,
+                                    save_path=self.results_path.as_posix(),
+                                    name="semantic_best")
                             renderer.save_svg(self.results_path.as_posix(), "semantic_best")
 
                 # log attention
                 if self.step == 0 and self.args.attention_init and self.accelerator.is_main_process:
                     plt_attn(renderer.get_attn(),
-                             renderer.get_thresh(),
-                             inputs,
-                             renderer.get_inds(),
-                             (self.results_path / "attention_map.jpg").as_posix())
+                            renderer.get_thresh(),
+                            inputs,
+                            renderer.get_inds(),
+                            (self.results_path / "attention_map.jpg").as_posix())
 
                 self.step += 1
                 pbar.update(1)
 
         # saving final svg
         renderer.save_svg(self.svg_logs_dir.as_posix(), "final_svg_tmp")
-        # stroke pruning
         if self.args.opacity_delta != 0:
             remove_low_opacity_paths(self.svg_logs_dir / "final_svg_tmp.svg",
-                                     self.results_path / "final_svg.svg",
-                                     self.args.opacity_delta)
+                                    self.results_path / "final_svg.svg",
+                                    self.args.opacity_delta)
 
         # save raster img
         final_raster_sketch = renderer.get_image().to(self.device)
@@ -469,6 +504,7 @@ class DiffSketcherPipeline(ModelState):
             ])
 
         self.close(msg="painterly rendering complete.")
+
 
     def get_target(self,
                    target_file,
